@@ -1,0 +1,112 @@
+name: Personal release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Read versions
+        run: |
+          prop() { grep -E "^de\.felixnuesse\.extract\.$1=" gradle.properties | cut -d= -f2; }
+          BASE_VERSION=$(sed -nE "s/^ +versionName '([^']+)'$/\1/p" app/build.gradle)
+          test -n "$BASE_VERSION"
+          {
+            echo "GO_VERSION=$(prop goVersion)"
+            echo "NDK_VERSION=$(prop ndkVersion)"
+            echo "RCLONE_VERSION=$(prop rCloneVersion)"
+            echo "VERSION_NAME=$BASE_VERSION.$GITHUB_RUN_NUMBER"
+            echo "VERSION_CODE=$((1000 + GITHUB_RUN_NUMBER * 10))"
+            echo "APP_ID=org.ariyaneghbal.roundsync"
+          } >> "$GITHUB_ENV"
+
+      - name: Patch app ID, name and version
+        run: |
+          # patch FILE REGEX REPLACEMENT: fails unless exactly one line matches
+          patch() {
+            local count
+            count=$(grep -cE "$2" "$1" || true)
+            if [ "$count" != 1 ]; then
+              echo "::error::Expected 1 match for '$2' in $1, found $count"
+              exit 1
+            fi
+            sed -i -E "s~$2~$3~" "$1"
+          }
+          patch app/build.gradle "^( +)applicationId '[^']+'" "\1applicationId '$APP_ID'"
+          patch app/build.gradle "^( +)versionName '[^']+'" "\1versionName '$VERSION_NAME'"
+          patch app/build.gradle "^( +)versionCode [0-9]+" "\1versionCode $VERSION_CODE"
+          for name in app_name app_short_name; do
+            files=$(grep -lE "<string name=\"$name\"" app/src/main/res/values*/strings.xml)
+            for file in $files; do
+              patch "$file" "(<string name=\"$name\"[^>]*>)[^<]*<" "\1RS Personal<"
+            done
+          done
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+
+      - name: Install NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --install "ndk;$NDK_VERSION"
+
+      - name: Build signed release
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          base64 -d <<< "$KEYSTORE_B64" > "$RUNNER_TEMP/release.p12"
+          ./gradlew assembleOssRelease \
+            -Pandroid.injected.signing.store.file="$RUNNER_TEMP/release.p12" \
+            -Pandroid.injected.signing.store.password="$KEYSTORE_PASSWORD" \
+            -Pandroid.injected.signing.key.alias=personal \
+            -Pandroid.injected.signing.key.password="$KEYSTORE_PASSWORD"
+
+      - name: Verify APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          APK=$(ls app/build/outputs/apk/oss/release/*-oss-arm64-v8a-release.apk)
+          TOOLS=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)
+
+          CERTS=$("$TOOLS/apksigner" verify --print-certs "$APK")
+          ACTUAL=$(grep -oE 'certificate SHA-256 digest: [0-9a-f]{64}' <<< "$CERTS" | awk '{print $NF}' | sort -u)
+          EXPECTED=$(keytool -exportcert -keystore "$RUNNER_TEMP/release.p12" \
+            -storepass:env KEYSTORE_PASSWORD -alias personal | sha256sum | cut -d' ' -f1)
+          echo "Certificate SHA-256: $ACTUAL"
+          [ "$ACTUAL" = "$EXPECTED" ] || { echo "::error::Certificate does not match the keystore"; exit 1; }
+
+          BADGING=$("$TOOLS/aapt2" dump badging "$APK")
+          grep -F "package: name='$APP_ID' " <<< "$BADGING" || { echo "::error::Wrong app ID"; exit 1; }
+          if grep -F "application-debuggable" <<< "$BADGING"; then
+            echo "::error::APK is debuggable"
+            exit 1
+          fi
+          echo "APK=$APK" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$VERSION_NAME" "$APK" \
+            --target "$GITHUB_SHA" \
+            --title "$VERSION_NAME" \
+            --notes "Commit: $GITHUB_SHA
+          rclone: $RCLONE_VERSION
+          APK SHA-256: $(sha256sum "$APK" | cut -d' ' -f1)"
